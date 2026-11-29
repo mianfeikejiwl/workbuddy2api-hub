@@ -28,6 +28,7 @@ import io
 import shutil
 import ipaddress
 from collections import OrderedDict, deque
+from datetime import date, timedelta
 import re
 import atexit
 import json
@@ -1914,6 +1915,14 @@ def range_query(query):
         values = query.get(name) or [None]
         return values[0] if values else None
     return first("range"), first("since"), first("until")
+
+
+def _usage_board_window(period, since, until, now):
+    if period in ("d3", "d30"):
+        return now - (3 if period == "d3" else 30) * 86400, now
+    return range_window(period, since, until)
+
+
 def row_outcome(row):
     """Terminal state of a request row.
 
@@ -8733,6 +8742,120 @@ def _new_analytics_model_stat():
     return {**_new_analytics_stat(), **dict.fromkeys(_MODEL_CREDIT_SAMPLE_FIELDS, 0)}
 
 
+def _model_credit_sample_tokens(row, outcome, values):
+    # Legacy rows use zero for missing billing data as well as free requests.
+    # Keep only complete text requests with a known positive charge.
+    if (outcome != "completed" or (row.get("kind") or "chat") != "chat"
+            or values[5] <= 0 or not math.isfinite(values[5])):
+        return 0
+    return max(0, values[4] or (values[0] + values[1]))
+
+
+_MODEL_CREDIT_TREND_DAYS = (7, 14, 30)
+_USAGE_BOARD_RANGES = ("today", "d3", "week", "month", "d30", "all", "custom")
+_model_credit_trend_lock = threading.Lock()
+_model_credit_trend_state = {}
+_model_credit_window_state = {}
+
+
+def _advance_model_credit_buckets(state, inputs, log_key, since, until, recent=False):
+    # The recent index moves forward at midnight. An exact query resumes only
+    # when both bounds match, because a partial day cannot be recovered by day sums.
+    fingerprint = (inputs, None if recent else (since, until))
+    if (state.get("fingerprint") != fingerprint or (recent and since < state["since"])
+            or not _log_resume_ok(state, log_key)):
+        state.clear()
+        state.update(fingerprint=fingerprint, offset=0, tail=b"", key=log_key,
+                     buckets={}, max_at=0)
+    buckets = state["buckets"]
+    if recent:
+        floor = _local_day_key(since)
+        for day in [day for day in buckets if day < floor]:
+            del buckets[day]
+
+    def fold(row):
+        at, model = row.get("at"), row.get("model")
+        if not isinstance(at, (int, float)) or not math.isfinite(at):
+            return
+        if ((since is not None and at < since) or (until is not None and at > until)
+                or not isinstance(model, str) or not model):
+            return
+        values = _analytics_row_values(row)
+        try:
+            tokens = _model_credit_sample_tokens(row, row_outcome(row), values)
+            if not tokens or not math.isfinite(tokens):
+                return
+            day = _local_day_key(at)
+        except (TypeError, ValueError, OverflowError, OSError):
+            return
+        bucket = buckets.setdefault(day, {})
+        key = row_realm(row), model
+        old_tokens, old_credits, count = bucket.get(key, (0, 0, 0))
+        bucket[key] = old_tokens + tokens, old_credits + values[5], count + 1
+        state["max_at"] = max(state["max_at"], at)
+
+    offset, error = _scan_usage_from(
+        state["offset"], fold,
+        skip_raw=lambda raw: _line_outside_window_bytes(raw, since, until),
+        bounds=(since, until))
+    if error is not None:
+        state.clear()
+        raise error
+    state.update(offset=offset, tail=_log_tail_signature(offset), key=log_key, since=since)
+    return buckets
+
+
+def model_credit_trend(realm, days=None, *, since=None, until=None, rolling=False):
+    """Share daily aggregates for recent presets and honor exact custom cutoffs."""
+    now = time.time()
+    if days is not None:
+        since = _local_midnight(now, days_back=days - 1)
+    first = _local_day_key(since) if since is not None else None
+    last = _local_day_key(until if until is not None else now)
+    recent_floor = _local_midnight(now, days_back=31)
+    with _model_credit_trend_lock:
+        inputs = (USAGE_LOG, _realm_inputs(), wb_time.enabled(), time.tzname)
+        log_key = _usage_log_key()
+        recent = _model_credit_trend_state
+        exact = _model_credit_window_state
+        if since is not None and since >= recent_floor and (until is None or rolling):
+            buckets = _advance_model_credit_buckets(recent, inputs, log_key, recent_floor,
+                                                     None, recent=True)
+            if until is not None and recent["max_at"] > until:
+                buckets = _advance_model_credit_buckets(exact, inputs, log_key, since, until)
+            elif since != _local_midnight(since):
+                # Only the first day's boundary is partial for an open or rolling range.
+                edge = _advance_model_credit_buckets(
+                    {}, inputs, log_key, since, _local_midnight(since, days_back=-1))
+                buckets = {**buckets, first: edge.get(first, {})}
+        else:
+            buckets = _advance_model_credit_buckets(exact, inputs, log_key, since, until)
+
+        by_model, observed = {}, set()
+        for day, entries in sorted(buckets.items()):
+            if (first is not None and day < first) or day > last:
+                continue
+            for (sample_realm, model), (tokens, credits, count) in entries.items():
+                if sample_realm == realm:
+                    observed.add(day)
+                    by_model.setdefault(model, []).append({
+                        "date": day, "tokens": tokens, "credits": credits, "samples": count,
+                        "credits_per_100m_tokens": credits / tokens * 100_000_000,
+                    })
+    if first is None:
+        first = min(observed, default=last)
+    start_date = date.fromisoformat(first)
+    span = (date.fromisoformat(last) - start_date).days
+    if 0 <= span <= 366:
+        dates = [(start_date + timedelta(days=offset)).isoformat() for offset in range(span + 1)]
+    else:
+        dates = sorted(observed | {first, last}) if span > 366 else []
+    models = sorted(by_model.items(), key=lambda item: (
+        -sum(point["tokens"] for point in item[1]), item[0]))
+    return {"dates": dates, "models": [{"model": name, "points": points}
+                                       for name, points in models]}
+
+
 # Rows the per-key table folds traffic into when no real key id applies.
 # `before` and `anon` are told apart by whether the row carries a `key` field
 # at all: rows written before this feature existed have none, and their number
@@ -8869,12 +8992,7 @@ def _fold_usage_analytics(row, realm, maps, half, pricing_on=None, also=None,
     _priced_note(priced, row, cost, pricing)
     cost_cny = cost["cny"] if cost["known"] else 0.0
     vals = _analytics_row_values(row)
-    # Zero also means "credit missing" in legacy rows. Pair tokens and credits
-    # only on completed text requests with an actual positive charge.
-    sample_tokens = 0
-    if (not is_err and (row.get("kind") or "chat") == "chat"
-            and vals[5] > 0 and math.isfinite(vals[5])):
-        sample_tokens = max(0, vals[4] or (vals[0] + vals[1]))
+    sample_tokens = _model_credit_sample_tokens(row, outcome, vals)
     acct_uid = row.get("account") or "(unattributed)"
     m_id = row.get("model") or "(unknown)"
     # A row written before this feature existed has no `key` field at all; a
@@ -11240,10 +11358,7 @@ def _build_usage_board(key, matrix, stop, progress):
     if stop.is_set():
         return None, None
     now = time.time()
-    if period in ("d3", "d30"):
-        lo, hi = now - (3 if period == "d3" else 30) * 86400, now
-    else:
-        lo, hi = range_window(period, since, until)
+    lo, hi = _usage_board_window(period, since, until, now)
     shi = now if hi is None else hi
     slo = lo if lo is not None else _local_midnight(now, 365) if period == "all" else shi - 86400
     span = shi - slo
@@ -13250,7 +13365,7 @@ def runtime_settings_view():
         "accounts_dir": ACCOUNTS_DIR,
         "usage_dir": USAGE_DIR,
         "settings_file": wb_settings.settings_path(ACCOUNTS_DIR),
-"version": "2.2.9",
+"version": "2.3.1",
     }
 def current_account():
     """Account used for display purposes (health / usage summaries)."""
@@ -23104,6 +23219,57 @@ def stream_responses_events(upstream, model, holder):
 # ---------------------------------------------------------------------------
 # HTTP layer
 # ---------------------------------------------------------------------------
+def _accepts_gzip(header_value):
+    """Accept-Encoding 里是否明确接受 gzip（q=0 视为拒绝）。
+
+    只找 gzip 这一项：面板首页只需要决定「压不压」，不需要做内容协商的
+    优先级排序；没写 gzip 或写了 q=0 就按不接受处理，退回原始字节。
+    """
+    for part in str(header_value or "").split(","):
+        token, _, params = part.partition(";")
+        if token.strip().lower() != "gzip":
+            continue
+        quality = 1.0
+        for param in params.split(";"):
+            name, _, value = param.partition("=")
+            if name.strip().lower() == "q":
+                try:
+                    quality = float(value.strip())
+                except ValueError:
+                    quality = 0.0
+        return quality > 0
+    return False
+
+
+_DASHBOARD_GZIP_LOCK = threading.Lock()
+# 首页压缩体按身份表示的校验符缓存：文件 / 面板语言 / 默认出口不变时，
+# 那份 1.6MB 的 HTML 只在第一次被 gzip 客户端请求时压一次。
+_DASHBOARD_GZIP_CACHE = {}
+
+
+def _dashboard_gzip(etag, body):
+    """把首页压成 gzip 字节；压缩失败返回 None，调用方退回未压缩。"""
+    with _DASHBOARD_GZIP_LOCK:
+        cached = _DASHBOARD_GZIP_CACHE.get(etag)
+    if cached is not None:
+        return cached
+    try:
+        # 用 GzipFile 而不是 gzip.compress(..., mtime=0)：后者到 3.11 才接受
+        # mtime，而本仓库要兼容 3.9。mtime=0 让同一份输入产出稳定字节。
+        buffer = io.BytesIO()
+        with gzip.GzipFile(fileobj=buffer, mode="wb", compresslevel=6,
+                           mtime=0) as out:
+            out.write(body)
+        packed = buffer.getvalue()
+    except Exception:
+        return None
+    with _DASHBOARD_GZIP_LOCK:
+        if len(_DASHBOARD_GZIP_CACHE) >= 4:
+            _DASHBOARD_GZIP_CACHE.clear()
+        _DASHBOARD_GZIP_CACHE[etag] = packed
+    return packed
+
+
 def _if_none_match_hit(header_value, etag):
     """If-None-Match 头是否命中给定的 ETag。
 
@@ -23338,7 +23504,7 @@ class Handler(BaseHTTPRequestHandler):
             super().finish()
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
             pass
-    server_version = "wb-proxy/2.2.9"
+    server_version = "wb-proxy/2.3.1"
     def log_message(self, fmt, *args):
         # 静默过滤前端看板高频定时心跳的正常 200 GET 请求（/logs、/usage、/accounts 轮询等）
         # 避免自增死循环刷屏与日志污染。遇 4xx/5xx 异常或所有非 GET 业务操作依然如实记录。
@@ -24203,6 +24369,7 @@ class Handler(BaseHTTPRequestHandler):
         is_text_route = path in (
             "/v1/models", "/models", "/v1/balance-summary",
             "/usage", "/v1/usage", "/usage/recent", "/usage/analytics",
+            "/usage/model-credit-trend",
             "/usage/by-account", "/usage/remaining", "/usage/perf",
             "/usage/timeseries", "/usage/board", "/activity/history",
         )
@@ -24282,6 +24449,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._get_accounts_login_poll(query)
         if path == "/usage/analytics":
             return self._get_usage_analytics(query)
+        if path == "/usage/model-credit-trend":
+            return self._get_model_credit_trend(query)
         if path == "/usage/board":
             return self._get_usage_board(query)
         if path == "/usage/by-account":
@@ -25285,13 +25454,43 @@ class Handler(BaseHTTPRequestHandler):
             lambda: usage_analytics_etag(realm=req_realm, range=req_range,
                                          since=req_since, until=req_until))
 
+    def _get_model_credit_trend(self, query):
+        if not self._authorized():
+            return
+        realm = (query.get("realm") or [CURRENT_REALM])[0]
+        period, since, until = range_query(query)
+        try:
+            if realm not in ("intl", "cn", "codearts"):
+                raise ValueError
+            if period is None:
+                days = int((query.get("days") or ["14"])[0])
+                if days not in _MODEL_CREDIT_TREND_DAYS:
+                    raise ValueError
+                bounds = {"days": days}
+            else:
+                if period not in _USAGE_BOARD_RANGES:
+                    raise ValueError
+                lo, hi = _usage_board_window(period, since, until, time.time())
+                for value in (lo, hi):
+                    if value is not None:
+                        date.fromisoformat(wb_time.day_key(value))
+                bounds = {"since": lo, "until": hi, "rolling": period in ("d3", "d30")}
+        except (ValueError, OverflowError, OSError):
+            return self._error(400, "Invalid credit trend range or realm", "invalid_request_error")
+        try:
+            result = model_credit_trend(realm, **bounds)
+        except Exception as exc:
+            log("model credit trend read failed: %s" % type(exc).__name__, level="WARN")
+            return self._error(500, "Could not read model credit trend", "server_error")
+        return self._json_panel(200, result)
+
     def _get_usage_board(self, query):
         if not self._authorized():
             return
         if USAGE_BOARD is None:
             return self._error(503, "Usage dashboard is starting", "server_error")
         period, since, until = range_query(query)
-        period = period if period in ("today", "d3", "week", "month", "d30", "all", "custom") else "today"
+        period = period if period in _USAGE_BOARD_RANGES else "today"
         if period != "custom":
             since = until = None
         else:
@@ -25584,33 +25783,13 @@ class Handler(BaseHTTPRequestHandler):
         return self._error(404, "no such key", "invalid_request_error")
 
     def _dashboard(self):
-        try:
-            with open(DASHBOARD_HTML, "rb") as fh:
-                body = fh.read()
-        except Exception as exc:
-            return self._error(500, f"dashboard.html unavailable: {exc}")
-        # The static file carries a placeholder; replace it with the instance
-        # default so the first paint already uses the right language.
+        # 注入值先定下来：ETag 覆盖它们，而 304 校验要在读文件之前完成——
+        # 否则每次「只是回来校验一下」的打开都要白读一遍 1.6MB。
         language = wb_settings.ui_language(ACCOUNTS_DIR)
-        body = body.replace(
-            b'data-ui-language="__WB_UI_LANGUAGE__"',
-            ('data-ui-language="%s"' % language).encode("utf-8"),
-        )
         # Snapshot the persisted exit for the first paint and for the ETag.
         # The view selector follows its own state, including ?view= overrides.
         realm = CURRENT_REALM
         realm_label = {"codearts": "CodeArts", "cn": "国内版"}.get(realm)
-        if realm_label:
-            body = body.replace(b'data-gateway-realm="intl"',
-                                ('data-gateway-realm="%s"' % realm).encode("ascii"), 1)
-            body = body.replace(
-                '<span id="headerRealmName">国际版</span>'.encode("utf-8"),
-                ('<span id="headerRealmName">%s</span>' % realm_label).encode("utf-8"), 1)
-        # 面板首页是纯静态资源（服务端逐字节原样发出、不含任何机密），所以可以
-        # 允许浏览器存储副本、每次打开再回源校验：校验命中回 304（无 body），
-        # 省下整页（约 470KB）的重复下载，手机 / Tailscale 远程访问体感最明显。
-        #
-        # 文件、面板语言或默认出口任一变化时，浏览器都要重新读取首页。
         etag = None
         try:
             st = os.stat(DASHBOARD_HTML)
@@ -25621,15 +25800,22 @@ class Handler(BaseHTTPRequestHandler):
             # stat 取不到（或时间戳无法表示）不是致命错误：退化为一律按普通
             # 200 处理，只是这一次没有条件请求支持，绝不让面板页本身打不开。
             etag = None
+        # 传输侧再叠一层 gzip：页面本身不动、不压缩源文件，只在浏览器接受时发
+        # 压缩体。gzip 变体与原始字节是两份不同的表示，所以它的校验符带 -gzip
+        # 后缀，两种编码的 304 校验互不串用；Vary 让沿途缓存分开存。
+        use_gzip = _accepts_gzip(self.headers.get("Accept-Encoding"))
+        response_etag = etag
+        if etag is not None and use_gzip:
+            response_etag = etag[:-1] + '-gzip"'
         # 只认 If-None-Match，不发送、也不理会 If-Modified-Since。Last-Modified
         # 只能描述文件的 mtime，而响应体还取决于语言：日期无法表达这个输入，
         # 一旦发布出去，偏好日期的客户端就会拿它校验，语言一变就拿到过期的
         # 304。ETag 覆盖全部输入、单靠它就足够完备，所以干脆不提供日期——
         # 不发布它，客户端就没有用它的理由（RFC 7232 §2.2 里 Last-Modified 只是
         # SHOULD，响应体并非单一文件、没有可一致表达的修改日期，只发 ETag 完备）。
-        if etag is not None:
+        if response_etag is not None:
             inm = self.headers.get("If-None-Match")
-            if inm is not None and _if_none_match_hit(inm, etag):
+            if inm is not None and _if_none_match_hit(inm, response_etag):
                 # 304 不带 body：浏览器手里已有一份，一个字节都不用再传。也不带
                 # Content-Length：304 按 RFC 7230 §3.3.3 在空行处结束，再报全量
                 # 长度反而会诱使客户端 / 代理等待一个永远不会来的 body。校验符和
@@ -25637,21 +25823,55 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_response(304)
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("X-Robots-Tag", "noindex, nofollow")
-                self.send_header("ETag", etag)
+                self.send_header("Vary", "Accept-Encoding")
+                self.send_header("ETag", response_etag)
                 self.end_headers()
                 return
+        try:
+            with open(DASHBOARD_HTML, "rb") as fh:
+                body = fh.read()
+        except Exception as exc:
+            return self._error(500, f"dashboard.html unavailable: {exc}")
+        # The static file carries a placeholder; replace it with the instance
+        # default so the first paint already uses the right language.
+        body = body.replace(
+            b'data-ui-language="__WB_UI_LANGUAGE__"',
+            ('data-ui-language="%s"' % language).encode("utf-8"),
+        )
+        if realm_label:
+            body = body.replace(b'data-gateway-realm="intl"',
+                                ('data-gateway-realm="%s"' % realm).encode("ascii"), 1)
+            body = body.replace(
+                '<span id="headerRealmName">国际版</span>'.encode("utf-8"),
+                ('<span id="headerRealmName">%s</span>' % realm_label).encode("utf-8"), 1)
+        # 面板首页是纯静态资源（服务端逐字节原样发出、不含任何机密），所以可以
+        # 允许浏览器存储副本、每次打开再回源校验：校验命中回 304（无 body），
+        # 省下整页的重复下载，手机 / Tailscale 远程访问体感最明显。
+        payload = body
+        content_encoding = None
+        if use_gzip:
+            packed = _dashboard_gzip(etag or ("anon-%d" % len(body)), body)
+            if packed is not None:
+                payload = packed
+                content_encoding = "gzip"
+        if content_encoding is None and etag is not None:
+            # 压缩失败退回原始字节：校验符也得退回身份表示的那一个。
+            response_etag = etag
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(len(payload)))
+        if content_encoding:
+            self.send_header("Content-Encoding", content_encoding)
+        self.send_header("Vary", "Accept-Encoding")
         self.send_header("X-Robots-Tag", "noindex, nofollow")
         # no-cache 而不是 no-store：允许存储，但每次使用前必须回源校验；配合
         # 上面的校验符，校验命中的代价是一次 304 而不是整页约 470KB。不加
         # max-age：没有它浏览器每次打开都会校验，应用更新后新版页面立即生效。
         self.send_header("Cache-Control", "no-cache")
-        if etag is not None:
-            self.send_header("ETag", etag)
+        if response_etag is not None:
+            self.send_header("ETag", response_etag)
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(payload)
     def _read_chunked_body(self, max_bytes=MAX_PAYLOAD_BYTES):
         """Decode a Transfer-Encoding: chunked body into bytes.
 
@@ -26763,6 +26983,11 @@ class Handler(BaseHTTPRequestHandler):
         prompt = payload.get("prompt")
         if not isinstance(prompt, str) or prompt.strip() == "":
             raise wb_media.MediaError("INVALID_ARGS", "prompt 必填，且必须是非空字符串")
+        requested = payload.get("model")
+        if isinstance(requested, str) and requested.strip():
+            blocked = self._key_model_error(requested.strip())
+            if blocked:
+                raise wb_media.MediaError("NO_MEDIA_MODEL", blocked)
         models = self._media_catalog(realm)
         tag = (wb_media.TAG_IMAGE_TO_IMAGE if kind == "edit"
                else wb_media.TAG_TEXT_TO_IMAGE)
@@ -27067,6 +27292,12 @@ class Handler(BaseHTTPRequestHandler):
                 % store.pending_count()))
         try:
             realm = self._media_realm(config)
+            requested = payload.get("model")
+            if isinstance(requested, str) and requested.strip():
+                blocked = self._key_model_error(requested.strip())
+                if blocked:
+                    return self._media_error(
+                        wb_media.MediaError("NO_MEDIA_MODEL", blocked))
             models = self._media_catalog(realm)
             # 参考素材也算"有输入图"：选模型要按 image-to-video 那一组走。
             ref_images = wb_media._reference_list(payload, "reference_images")
@@ -28369,11 +28600,19 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(raw, dict):
                 return self._error(400, "codearts must be an object",
                                    "invalid_request_error")
+            before = wb_codearts.load_config(ACCOUNTS_DIR)
             try:
                 wb_codearts.save_config(ACCOUNTS_DIR, raw)
             except ValueError as exc:
                 return self._error(400, str(exc), "invalid_request_error")
-            wb_codearts.invalidate_models()
+            # 只有模型目录相关的开关变了才清缓存。以前无条件 invalidate_models()，
+            # 调个冷却秒数 / 超时也会把每个账号的模型目录清空，下一次
+            # /v1/models 重新打三路上游发现——纯粹白付上游请求。
+            after = wb_codearts.load_config(ACCOUNTS_DIR)
+            if (before.get("enabled") != after.get("enabled")
+                    or before.get("models_ttl_seconds") != after.get("models_ttl_seconds")
+                    or before.get("benefit_auto_claim") != after.get("benefit_auto_claim")):
+                wb_codearts.invalidate_models()
             wb_codearts.invalidate_overview()
             reply["codearts"] = wb_codearts.masked_config(ACCOUNTS_DIR)
             if reconcile_codearts_realm():
@@ -29041,6 +29280,16 @@ class Handler(BaseHTTPRequestHandler):
             status, html = wb_codearts.oauth_callback_get(cfg, query)
         except Exception as exc:
             status, html = 400, "<h3>登录失败：%s</h3>" % exc
+        if status in (301, 302, 303, 307, 308):
+            # portal 的登录链路要求这次回调真的 3xx 跳回 redirect。用
+            # 200 + meta refresh 会把链路停在半路，第二次带 code 的回调
+            # 就不会来了——用户只能手工拼 URL 才能登录。
+            self.send_response(status)
+            self.send_header("Location", html)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
         raw = ("<!doctype html><meta charset=\"utf-8\"><body style=\"font-family:sans-serif;"
                "padding:32px;line-height:1.7\">" + html + "</body>").encode("utf-8")
         self.send_response(status)
