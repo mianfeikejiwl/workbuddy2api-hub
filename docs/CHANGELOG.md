@@ -1,3 +1,41 @@
+## v2.3.9
+
+- **修复面板修改密码触发 401 踢出登录的竞态与错误提示吞没问题**：
+  - [`wb_settings.py`](../wb_settings.py) 的 `PanelSessions` 新增 `revoke_others(keep_token)`，[`wb_proxy.py`](../wb_proxy.py) 的 `POST /panel/password` 改密为非默认密码时只吊销其他浏览器会话、保留当前标签页会话，消除 5 秒定时轮询带着旧 token 在飞晚到触发 401 踢下线的竞态（此前仅改成 `admin` 时未吊销旧 token 才不触发）。
+  - [`dashboard.html`](../dashboard.html) 的 `postJSON()` 新增 `keepSessionOn401` 选项，`savePanelPassword()` 与 `saveIdentityVersions()` 遇到「当前密码不正确」等业务校验 401 时留在当前页弹出明确错误提示，不再被通用 401 拦截器清会话踢出；`getJSON()` 与 `postJSON()` 同时校验 `sentToken === PANEL_TOKEN`，避免过期旧 token 的延迟响应误杀新会话。
+- **修复纯文本入口编辑 API Key 误退出登录**：`loadKeyExtraModelCatalog()` 改用普通 `fetch`，`/v1/media/models` 在纯文本号池入口返回 `403 pool_boundary` 时静默降级，不再触发 `panelSessionLost()`。
+- **回归测试**：扩展 [`tests/_test_panel_password.py`](../tests/_test_panel_password.py) 并新增 [`tests/_test_panel_password_ui.js`](../tests/_test_panel_password_ui.js)；全量测试 **341 个套件：256 个 Python + 85 个 JS，341 passed, 0 failed, 0 skipped**。
+
+## v2.3.8
+
+- **新增 WorkBuddy 云端 `agentic_search` 搜索后端（[PR #59](https://github.com/niyouqianma/workbuddy2api-hub/pull/59) / [#58](https://github.com/niyouqianma/workbuddy2api-hub/issues/58)，感谢 [@Swcmb](https://github.com/Swcmb)）**：
+  - `wb_webgateway` 新增 [`wb_webgateway/providers/agentic.py`](../wb_webgateway/providers/agentic.py) provider，对接 `/agenttool/v1/agentic_search` SSE 多步深度检索并将带引用的综述与来源映射为 `ir.result_item`（综述正文仅挂首条，避免按来源条数复制翻倍）；SSE 帧切分、`<selected-refs>` 清洗、来源提取与截断移植自 DSH-Workbuddy-WebSearch（MIT 许可保留署名）。
+  - 支持显式 `realm` 绑定与 Key 账号白名单透传，按 registry 规则换号与冷却；`TIMEOUT_BOUNDS` 补齐 `agentic` 缺省/上限（120s / 300s），默认关闭，面板「搜索后端」新增「云端深度检索」开关（三语文案与 `release/portable.txt` 同步），附 [`tests/_test_agentic_provider.py`](../tests/_test_agentic_provider.py)（30 项）。
+- **修复 API Key「模型准入」无法勾选媒体与嵌入模型**：
+  - [`dashboard.html`](../dashboard.html) 新增 `loadKeyExtraModelCatalog()`，按绑定出口拉取 `/v1/media/models`（生图 / 生视频）并纳入嵌入模型 `bge-m3`；媒体接口不可用或纯文本入口下静默降级不阻塞对话模型加载。
+  - 模型准入选择器按「对话模型 / 媒体与嵌入模型」分组展示并区分徽章（`生图` / `生视频` / `嵌入`），新增「全选对话 / 全选媒体」快捷按钮防止限聊 Key 误放昂贵视频模型，并自动保留已保存但离线未返回的模型 ID 防编辑误删；三语词典同步并新增 [`tests/_test_key_media_models_ui.js`](../tests/_test_key_media_models_ui.js)。
+- **全量测试**：**340 个套件：256 个 Python + 84 个 JS，340 passed, 0 failed, 0 skipped**。
+
+## v2.3.7
+
+- **实时 `/v3/config` 成为模型倍率唯一真相**：
+  - [`wb_proxy.py`](../wb_proxy.py) 的 `merge_catalog()` 新增 `source` 参数并在 `fetch_models()` 与 `refresh_catalog()` 中透传；当目录来自实时上游 API（`source == "remote"`）时，直接采信上游返回的实时 `credits`（例如国际版限免期间 `deepseek-v4.1-flash` 自动显示 `x0.00`，活动结束后上游改回 `x0.11` 也会自动同步，无需修改静态表再次发版）。
+  - 保留本地桌面旧缓存 / 兜底路径（`source != "remote"`）的 `#774` 防降级保护，离线或旧缓存仍维持静态表中的已付费价格兜底。
+  - 更新 [`tests/_test_remote_catalog.py`](../tests/_test_remote_catalog.py) 覆盖实时限免同步、活动恢复及本地缓存 `#774` 防降级场景。
+- **全量测试**：**338 个套件：255 个 Python + 83 个 JS，338 passed, 0 failed, 0 skipped**。
+
+## v2.3.6
+
+- **修复打开前端日志流导致 CPU 飙升与风扇狂转（Mac / Docker）**：
+  - 彻底根除新版外壳 `agent_c` 的 `ensureLogs()` `moveNode()` 未判重引起的 80ms 无限 DOM 拆挂重排循环，以及 `dispatchResizeSoon()` 未去重并与自身 `resize` 监听器形成无限 40ms 递归事件风暴的问题。
+  - 为 `agent_a`、`agent_c`、`observePageNav`、`custom-select` 增加重入守卫并跳过日志终端高频节点；为 `#logTerminalBody` 启用 CSS `contain:layout style paint` 并去掉 2000 行 `.log-line` 的 `transition` 注册；修复 `fetchNewLogs()` 空过滤命中时每 2 秒整表重写的问题。
+  - 优化可选的 [`wb_logstore.py`](../wb_logstore.py)：`LogStore.stats()` 增加变更代数失效缓存，`query(since_id=...)` 在无新日志且队列为空时直接内存短路，消除开启日志落库后 Docker 卷上每 2 秒的全表扫描。
+  - 新增 [`tests/_test_logs_cpu_idle.js`](../tests/_test_logs_cpu_idle.js) 与 [`tests/_test_logstore_idle_cache.py`](../tests/_test_logstore_idle_cache.py)。
+- **国际版 `deepseek-v4.1-flash` 实时目录自适应与双模型同时宣告**：
+  - `intl_model_alias()` 升级为按国际版实时 `/v3/config` 目录自适应（默认 `auto`）：实时目录存在免费原版 `deepseek-v4.1-flash`（`x0.00`）时直发原版不扣积分；若活动结束后原版下架、仅剩 `-sg`，自动恢复映射至 `deepseek-v4.1-flash-sg`；保留 `WB_INTL_MODEL_ALIAS=0/1` 手工覆盖与启动预热自动拉取国际版目录。
+  - `curate_remote_catalog()` 保留 `-sg` 变体（仅隐藏 `-x` 实验后缀），使 `/v1/models` 与控制台模型表同时列出免费 `deepseek-v4.1-flash` 与付费 `deepseek-v4.1-flash-sg`，支持客户端随时手动切换、直传 `-sg` 以及配合设置页 `6004` 降级链（`deepseek-v4.1-flash = deepseek-v4.1-flash-sg`）兜底。
+- **全量测试**：**338 个套件：255 个 Python + 83 个 JS，338 passed, 0 failed, 0 skipped**。
+
 ## v2.3.5
 
 - **「临期积分优先」深度加固（PR #57）**：
